@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -238,17 +239,54 @@ func linkBinary(manifestPath, output string) error {
 		hasCgo := fileExists(filepath.Join(tmpDir, ".has_cgo"))
 		hasCxx := fileExists(filepath.Join(tmpDir, ".has_cxx"))
 
+		parsedLDFlags, ldFlagInfo, err := parseLDFlags(m.LDFlags)
+		if err != nil {
+			return fmt.Errorf("parsing ldflags for %s: %w", importpath, err)
+		}
+
+		linkCfgForBinary := linkCfg
+		if hasCgo || ldFlagInfo.wantsExternalLinker() {
+			stdlibArchives, err := rebuildStdlibCgoPackages(linkCfg, tagsStr, tmpDir)
+			if err != nil {
+				return fmt.Errorf("rebuilding stdlib cgo packages for %s: %w", importpath, err)
+			}
+			if len(stdlibArchives) > 0 {
+				linkCfgForBinary, err = buildLinkImportcfg(tmpDir, linkCfg, stdlibArchives)
+				if err != nil {
+					return fmt.Errorf("building link importcfg for %s: %w", importpath, err)
+				}
+			}
+		}
+
 		// Compute link flags.
 		var linkFlags []string
-		if hasCgo {
-			extld := os.Getenv("CC")
+		if hasCgo || ldFlagInfo.wantsExternalLinker() {
+			extld := os.Getenv("GO2NIX_CC")
+			if extld == "" {
+				extld = os.Getenv("CC")
+			}
 			if hasCxx {
-				extld = os.Getenv("CXX")
+				if cxx := firstNonEmpty(os.Getenv("GO2NIX_CXX"), os.Getenv("CXX")); cxx != "" {
+					extld = cxx
+				}
 			}
 			if extld == "" {
-				return fmt.Errorf("cgo package requires CC (or CXX) but none is set")
+				if hasCgo {
+					return fmt.Errorf("cgo package requires CC (or CXX) but none is set")
+				}
+			} else if !ldFlagInfo.hasExtLD {
+				linkFlags = append(linkFlags, "-extld", extld)
 			}
-			linkFlags = append(linkFlags, "-extld", extld, "-linkmode", "external")
+			if hasCgo && ldFlagInfo.linkMode != "external" {
+				linkFlags = append(linkFlags, "-linkmode", "external")
+			}
+		}
+		packageCgoLDFlags, err := collectPackageCgoLDFlags(linkCfgForBinary, mainArchive)
+		if err != nil {
+			return fmt.Errorf("collecting cgo ldflags for %s: %w", importpath, err)
+		}
+		if extLDFlags := joinFlagGroups(ldFlagInfo.extLDFlags, strings.Join(packageCgoLDFlags, " ")); extLDFlags != "" {
+			linkFlags = append(linkFlags, "-extldflags", extLDFlags)
 		}
 
 		// Propagate sanitizer flags from gcflags to linker.
@@ -268,13 +306,9 @@ func linkBinary(manifestPath, output string) error {
 		linkArgs := []string{
 			"-buildid=redacted",
 			"-buildmode=" + buildMode,
-			"-importcfg", linkCfg,
+			"-importcfg", linkCfgForBinary,
 		}
-		ldflags, err := expandLDFlags(m.LDFlags)
-		if err != nil {
-			return fmt.Errorf("parsing ldflags for %s: %w", importpath, err)
-		}
-		linkArgs = append(linkArgs, ldflags...)
+		linkArgs = append(linkArgs, parsedLDFlags...)
 		linkArgs = append(linkArgs, linkFlags...)
 		linkArgs = append(linkArgs, "-o", filepath.Join(binDir, binname))
 		linkArgs = append(linkArgs, mainArchive)
@@ -318,22 +352,239 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
-// expandLDFlags splits each ldflag element into separate exec arguments using
-// shell-style quoting rules.
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func buildLinkImportcfg(tmpDir, baseCfg string, stdlibArchives map[string]string) (string, error) {
+	data, err := os.ReadFile(baseCfg)
+	if err != nil {
+		return "", err
+	}
+
+	var b strings.Builder
+	b.Write(data)
+	for importPath, archive := range stdlibArchives {
+		fmt.Fprintf(&b, "packagefile %s=%s\n", importPath, archive)
+	}
+
+	path := filepath.Join(tmpDir, "importcfg.link.stdlib")
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func collectPackageCgoLDFlags(linkCfg, mainArchive string) ([]string, error) {
+	data, err := os.ReadFile(linkCfg)
+	if err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]bool)
+	var out []string
+	collect := func(path string) error {
+		flagPath := path + ".cgo_ldflags"
+		if _, err := os.Stat(flagPath); err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		flagData, err := os.ReadFile(flagPath)
+		if err != nil {
+			return err
+		}
+		var flags []string
+		if err := json.Unmarshal(flagData, &flags); err != nil {
+			return err
+		}
+		for _, flag := range flags {
+			if seen[flag] {
+				continue
+			}
+			seen[flag] = true
+			out = append(out, flag)
+		}
+		return nil
+	}
+
+	if err := collect(mainArchive); err != nil {
+		return nil, err
+	}
+
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "packagefile ") {
+			continue
+		}
+		rest := strings.TrimPrefix(line, "packagefile ")
+		_, path, ok := strings.Cut(rest, "=")
+		if !ok {
+			continue
+		}
+		if err := collect(path); err != nil {
+			return nil, err
+		}
+	}
+
+	return out, nil
+}
+
+func rebuildStdlibCgoPackages(linkCfg, tags, tmpDir string) (map[string]string, error) {
+	pkgs, err := stdlibCgoPackages(linkCfg)
+	if err != nil {
+		return nil, err
+	}
+	if len(pkgs) == 0 {
+		return nil, nil
+	}
+
+	outDir := filepath.Join(tmpDir, "stdlib-cgo")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	gorootOut, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		return nil, fmt.Errorf("go env GOROOT: %w", err)
+	}
+	goroot := strings.TrimSpace(string(gorootOut))
+
+	archives := make(map[string]string, len(pkgs))
+	for _, pkg := range pkgs {
+		archive := filepath.Join(outDir, strings.ReplaceAll(pkg, "/", "_")+".a")
+		args := []string{"build", "-trimpath"}
+		if tags != "" {
+			args = append(args, "-tags", tags)
+		}
+		args = append(args, "-buildmode=archive", "-o", archive, ".")
+
+		cmd := exec.Command("go", args...)
+		cmd.Dir = filepath.Join(goroot, "src", filepath.FromSlash(pkg))
+		cmd.Env = append(os.Environ(), "GO111MODULE=off")
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			return nil, fmt.Errorf("building %s: %w", pkg, err)
+		}
+		archives[pkg] = archive
+	}
+	return archives, nil
+}
+
+func stdlibCgoPackages(linkCfg string) ([]string, error) {
+	data, err := os.ReadFile(linkCfg)
+	if err != nil {
+		return nil, err
+	}
+
+	cmd := exec.Command("go", "list", "-f", "{{if or .CgoFiles .CXXFiles}}{{.ImportPath}}{{end}}", "std")
+	cmd.Env = append(os.Environ(), "GO111MODULE=off")
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]bool)
+	var pkgs []string
+	for _, line := range strings.Split(string(out), "\n") {
+		pkg := strings.TrimSpace(line)
+		if pkg == "" || seen[pkg] || !strings.Contains(string(data), "packagefile "+pkg+"=") {
+			continue
+		}
+		seen[pkg] = true
+		pkgs = append(pkgs, pkg)
+	}
+	return pkgs, nil
+}
+
+type ldFlagInfo struct {
+	linkMode     string
+	hasExtLD     bool
+	hasExtLDFlag bool
+	extLDFlags   string
+}
+
+func (i ldFlagInfo) wantsExternalLinker() bool {
+	if i.linkMode != "" {
+		return i.linkMode == "external"
+	}
+	return i.hasExtLD || i.hasExtLDFlag
+}
+
+// parseLDFlags splits each ldflag element into separate exec arguments using
+// shell-style quoting rules and records whether the final argv requests an
+// external linker.
 //
 // Nix users write ldflags like ["-X main.Version=1.6"] or
 // ["-extldflags '-static -L/foo/lib'"] and expect the quoted value to stay
 // intact when invoking the linker directly.
-func expandLDFlags(flags []string) ([]string, error) {
+func parseLDFlags(flags []string) ([]string, ldFlagInfo, error) {
 	var out []string
+	var info ldFlagInfo
 	for _, f := range flags {
 		parts, err := splitShellFields(f)
 		if err != nil {
-			return nil, err
+			return nil, ldFlagInfo{}, err
 		}
-		out = append(out, parts...)
+		for i := 0; i < len(parts); i++ {
+			switch part := parts[i]; {
+			case part == "-linkmode":
+				if i+1 < len(parts) {
+					info.linkMode = parts[i+1]
+					out = append(out, part, parts[i+1])
+					i++
+				} else {
+					out = append(out, part)
+				}
+			case strings.HasPrefix(part, "-linkmode="):
+				info.linkMode = strings.TrimPrefix(part, "-linkmode=")
+				out = append(out, part)
+			case part == "-extld":
+				info.hasExtLD = true
+				if i+1 < len(parts) {
+					out = append(out, part, parts[i+1])
+					i++
+				} else {
+					out = append(out, part)
+				}
+			case strings.HasPrefix(part, "-extld="):
+				info.hasExtLD = true
+				out = append(out, part)
+			case part == "-extldflags":
+				info.hasExtLDFlag = true
+				if i+1 < len(parts) {
+					info.extLDFlags = joinFlagGroups(info.extLDFlags, parts[i+1])
+					i++
+				}
+			case strings.HasPrefix(part, "-extldflags="):
+				info.hasExtLDFlag = true
+				info.extLDFlags = joinFlagGroups(info.extLDFlags, strings.TrimPrefix(part, "-extldflags="))
+			default:
+				out = append(out, part)
+			}
+		}
 	}
-	return out, nil
+	return out, info, nil
+}
+
+func joinFlagGroups(existing, extra string) string {
+	existing = strings.TrimSpace(existing)
+	extra = strings.TrimSpace(extra)
+	if existing == "" {
+		return extra
+	}
+	if extra == "" {
+		return existing
+	}
+	return existing + " " + extra
 }
 
 func splitShellFields(s string) ([]string, error) {

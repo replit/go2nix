@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -16,6 +17,13 @@ import (
 
 func compileCgo(opts Options, files gofiles.PkgFiles, embedFlag string) error {
 	uid := strings.ReplaceAll(opts.ImportPath, "/", "_")
+
+	if opts.ImportPath != "main" && hasGoModRoot(opts.SrcDir) {
+		if err := compileCgoWithGoBuild(opts); err != nil {
+			return fmt.Errorf("go build cgo fallback: %w", err)
+		}
+		return nil
+	}
 
 	// Signal that cgo was used (linker needs -extld).
 	if nixBuildTop := os.Getenv("NIX_BUILD_TOP"); nixBuildTop != "" {
@@ -37,13 +45,22 @@ func compileCgo(opts Options, files gofiles.PkgFiles, embedFlag string) error {
 	}
 	defer os.RemoveAll(cgowork) //nolint:errcheck
 
-	cc := envOrDefault("CC", "gcc")
-	cxx := envOrDefault("CXX", "g++")
+	cc := envOrDefault("GO2NIX_CC", envOrDefault("CC", "gcc"))
+	cxx := envOrDefault("GO2NIX_CXX", envOrDefault("CXX", "g++"))
 
 	// Read CGO flags from environment (Nix CC wrapper sets these when C libs are in nativeBuildInputs).
 	cgoCflags := strings.Fields(os.Getenv("CGO_CFLAGS"))
 	cgoCxxflags := strings.Fields(os.Getenv("CGO_CXXFLAGS"))
 	cgoLdflags := strings.Fields(os.Getenv("CGO_LDFLAGS"))
+
+	// Resolve explicit #cgo {C,CPP,CXX,LD}FLAGS directives from source files.
+	directiveCflags, directiveCxxflags, directiveLdflags, err := resolveCgoDirectives(opts.SrcDir, files.CgoFiles, opts.goos, opts.goarch)
+	if err != nil {
+		return fmt.Errorf("cgo directives: %w", err)
+	}
+	cgoCflags = append(cgoCflags, directiveCflags...)
+	cgoCxxflags = append(cgoCxxflags, directiveCxxflags...)
+	cgoLdflags = append(cgoLdflags, directiveLdflags...)
 
 	// Resolve #cgo pkg-config: directives from source files.
 	// go tool cgo does not process pkg-config directives; that's done by cmd/go.
@@ -158,6 +175,14 @@ func compileCgo(opts Options, files gofiles.PkgFiles, embedFlag string) error {
 		}
 		if err := os.WriteFile(ldflagFile, []byte(sb.String()), 0o644); err != nil {
 			return fmt.Errorf("writing cgo_ldflag: %w", err)
+		}
+
+		data, err := json.Marshal(allLdflags)
+		if err != nil {
+			return fmt.Errorf("marshalling cgo ldflags: %w", err)
+		}
+		if err := os.WriteFile(opts.Output+".cgo_ldflags", data, 0o644); err != nil {
+			return fmt.Errorf("writing cgo ldflags sidecar: %w", err)
 		}
 	}
 
@@ -336,6 +361,59 @@ func compileCFiles(cc, cxx, cgowork, srcDir, uid string, files gofiles.PkgFiles,
 	return compiledOFiles, nil
 }
 
+func compileCgoWithGoBuild(opts Options) error {
+	args := []string{"build", "-trimpath", "-buildmode=archive", "-o", opts.Output}
+	if opts.Tags != "" {
+		args = append(args, "-tags", opts.Tags)
+	}
+	if len(opts.GCFlagsList) > 0 {
+		args = append(args, "-gcflags", strings.Join(opts.GCFlagsList, " "))
+	}
+	args = append(args, ".")
+
+	cmd := exec.Command("go", args...)
+	cmd.Dir = opts.SrcDir
+	cmd.Env = overrideGoBuildCompilerEnv(os.Environ())
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func overrideGoBuildCompilerEnv(env []string) []string {
+	cc := os.Getenv("GO2NIX_CC")
+	cxx := os.Getenv("GO2NIX_CXX")
+	if cc == "" && cxx == "" {
+		return env
+	}
+	filtered := make([]string, 0, len(env)+2)
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "CC=") || strings.HasPrefix(entry, "CXX=") {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	if cc != "" {
+		filtered = append(filtered, "CC="+cc)
+	}
+	if cxx != "" {
+		filtered = append(filtered, "CXX="+cxx)
+	}
+	return filtered
+}
+
+func hasGoModRoot(dir string) bool {
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
+}
+
 // cgoTestLinkAndDynimport performs the cgo test link and extracts dynamic imports.
 func cgoTestLinkAndDynimport(cc, cgowork string, opts Options, uid string, compiledOFiles, cgoFlagsLDFLAGS, cgoLdflags, cgoCflags []string) error {
 	cgoMainC := filepath.Join(cgowork, "_cgo_main.c")
@@ -450,6 +528,48 @@ func resolvePkgConfig(srcDir string, cgoFiles []string, goos, goarch string) (cf
 	ldflags = strings.Fields(strings.TrimSpace(string(ldflagsOut)))
 
 	return cflags, ldflags, nil
+}
+
+func resolveCgoDirectives(srcDir string, cgoFiles []string, goos, goarch string) (cflags, cxxflags, ldflags []string, err error) {
+	directives := []struct {
+		key    string
+		target *[]string
+	}{
+		{key: "CFLAGS:", target: &cflags},
+		{key: "CPPFLAGS:", target: &cflags},
+		{key: "CXXFLAGS:", target: &cxxflags},
+		{key: "LDFLAGS:", target: &ldflags},
+	}
+
+	for _, f := range cgoFiles {
+		preamble := cgoPreamble(filepath.Join(srcDir, f))
+		for _, line := range strings.Split(preamble, "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "#cgo ") {
+				continue
+			}
+			line = strings.TrimSpace(strings.TrimPrefix(line, "#cgo "))
+			if strings.Contains(line, "pkg-config:") {
+				continue
+			}
+
+			for _, directive := range directives {
+				idx := strings.Index(line, directive.key)
+				if idx < 0 {
+					continue
+				}
+				constraint := strings.TrimSpace(line[:idx])
+				if constraint != "" && !matchesCgoConstraint(constraint, goos, goarch) {
+					break
+				}
+				fields := strings.Fields(strings.TrimSpace(line[idx+len(directive.key):]))
+				*directive.target = append(*directive.target, fields...)
+				break
+			}
+		}
+	}
+
+	return cflags, cxxflags, ldflags, nil
 }
 
 // cgoPreamble returns the cgo preamble text (the doc comment on import "C")
